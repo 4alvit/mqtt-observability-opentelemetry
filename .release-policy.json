@@ -141,7 +141,7 @@
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
   "fuzzing": {
-    "toolkit_ref": "0ef5d19a724a3910985fae1a6ec86cd7a5c92cf7"
+    "toolkit_ref": "2477ebb85d0eaa3af219563aeee8ad8b68fa73fa"
   },
   "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
   "change_scope": {
