@@ -4,12 +4,6 @@ name: CI/CD
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-
-# One definition, four providers. The shared ladder runs this
-# repository's own suite on whichever tier can start it, in the order
-# run.cloud -> GitHub-hosted -> Blacksmith -> self-hosted ARC, so a single
-# run fails over instead of failing. The suite command and its preparation
-# are copied from the job this replaces; only the provider order moved.
 jobs:
   lint:
     name: Lint and type checks
@@ -69,18 +63,25 @@ jobs:
     timeout-minutes: 30
   docker-compose-test:
     name: Docker Compose Integration Test
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ad82740f3fa022fac8ba3733bc3a0c97f91cf269
-    permissions:
-      contents: read
-      actions: write
-    with:
-      gate-name: Docker Compose Integration Test
-    needs: [lint, test]
-      python-version: "3.12"
-      uv-version: "0.13.4"
-      suite-command: |
-        bash scripts/ci.sh integration
-      suite-timeout-minutes: 20
+    needs:
+      - lint
+      - test
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.13.4
+      - name: Run isolated Compose smoke with readiness and trace assertions
+        run: bash scripts/ci.sh integration
+    timeout-minutes: 20
   kubernetes-runtime:
     name: Hardened monitoring image startup
     runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
