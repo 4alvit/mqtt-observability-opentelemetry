@@ -13,60 +13,44 @@ env:
 jobs:
   lint:
     name: Lint and type checks
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ad82740f3fa022fac8ba3733bc3a0c97f91cf269
     strategy:
       matrix:
         component:
-          - mqtt-interceptor
-          - mosquitto-exporter
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-          version: 0.13.4
-      - name: Run the local component contract
-        env:
-          COMPONENT: ${{ matrix.component }}
-        run: bash scripts/ci.sh lint "$COMPONENT"
-    timeout-minutes: 30
+        - mqtt-interceptor
+        - mosquitto-exporter
+    permissions:
+      contents: read
+      actions: write
+    with:
+      gate-name: Lint and type checks
+      python-version: "3.12"
+      uv-version: "0.13.4"
+      suite-command: |
+        COMPONENT=${{ matrix.component }}
+        export COMPONENT
+        bash scripts/ci.sh lint "$COMPONENT"
+      suite-timeout-minutes: 30
   test:
     name: Unit tests
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ad82740f3fa022fac8ba3733bc3a0c97f91cf269
     strategy:
       matrix:
         component:
-          - mqtt-interceptor
-          - mosquitto-exporter
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-          version: 0.13.4
-      - name: Run the local component contract
-        env:
-          COMPONENT: ${{ matrix.component }}
-        run: bash scripts/ci.sh test "$COMPONENT"
-    timeout-minutes: 30
+        - mqtt-interceptor
+        - mosquitto-exporter
+    permissions:
+      contents: read
+      actions: write
+    with:
+      gate-name: Unit tests
+      python-version: "3.12"
+      uv-version: "0.13.4"
+      suite-command: |
+        COMPONENT=${{ matrix.component }}
+        export COMPONENT
+        bash scripts/ci.sh test "$COMPONENT"
+      suite-timeout-minutes: 30
   docker-compose-test:
     name: Docker Compose Integration Test
     uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ad82740f3fa022fac8ba3733bc3a0c97f91cf269
@@ -103,31 +87,28 @@ jobs:
       - name: Check non-root startup, writable data volumes and dashboard provisioning
         run: uv run --project mqtt-interceptor --locked python scripts/kubernetes_smoke.py
   otlp-tls:
-    name: OTLP TLS (Python ${{ matrix.python }})
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
-    timeout-minutes: 15
+    name: otlp-tls
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ad82740f3fa022fac8ba3733bc3a0c97f91cf269
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.14']
-    steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: 0.13.4
-      - name: Verify both real exporters and their TLS policies
-        env:
-          PYTHONPATH: mqtt-interceptor/src:mosquitto-exporter/src
-          UV_PYTHON: ${{ matrix.python }}
-        run: bash scripts/ci.sh tls
+        python:
+        - '3.11'
+        - '3.14'
+    permissions:
+      contents: read
+      actions: write
+    with:
+      gate-name: otlp-tls
+      python-version: "${{ matrix.python }}"
+      uv-version: "0.13.4"
+      suite-command: |
+        PYTHONPATH=mqtt-interceptor/src:mosquitto-exporter/src
+        export PYTHONPATH
+        UV_PYTHON=${{ matrix.python }}
+        export UV_PYTHON
+        bash scripts/ci.sh tls
+      suite-timeout-minutes: 15
   recovery-runtime:
     name: Recovery runtime (${{ matrix.arch }})
     runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
