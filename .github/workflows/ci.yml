@@ -17,8 +17,8 @@ jobs:
     strategy:
       matrix:
         component:
-        - mqtt-interceptor
-        - mosquitto-exporter
+          - mqtt-interceptor
+          - mosquitto-exporter
     permissions:
       contents: read
       actions: write
@@ -37,8 +37,8 @@ jobs:
     strategy:
       matrix:
         component:
-        - mqtt-interceptor
-        - mosquitto-exporter
+          - mqtt-interceptor
+          - mosquitto-exporter
     permissions:
       contents: read
       actions: write
@@ -93,8 +93,8 @@ jobs:
       fail-fast: false
       matrix:
         python:
-        - '3.11'
-        - '3.14'
+          - '3.11'
+          - '3.14'
     permissions:
       contents: read
       actions: write
