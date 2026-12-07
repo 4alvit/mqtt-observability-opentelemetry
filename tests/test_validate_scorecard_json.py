@@ -23,12 +23,12 @@ SHA = "a" * 40
 
 
 def complete() -> dict[str, Any]:
-    """Build v5.6.0 output independently of the validator's contract constants."""
+    """Build v5.7.0 output independently of the validator's contract constants."""
     return {
         "repo": {"name": f"github.com/{REPO}", "commit": SHA},
         "scorecard": {
-            "version": "v5.6.0",
-            "commit": "61e84743356275f6ffca23b1b2f2cb945e19eb96",
+            "version": "v5.7.0",
+            "commit": "d7552fb3cdc05e9f6426177d3328887304fce554",
         },
         "checks": [
             {
@@ -178,7 +178,7 @@ class ScorecardJSONTests(unittest.TestCase):
                     "commit": "c395761df6afe1a69e476bc60a013a94bcbc153f",
                 },
             ),
-            ("scorecard", {"version": "v5.6.0", "commit": "b" * 40}),
+            ("scorecard", {"version": "v5.7.0", "commit": "b" * 40}),
         ):
             with self.subTest(field=field, value=value):
                 result = complete()
