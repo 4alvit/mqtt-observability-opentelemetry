@@ -2,23 +2,27 @@
 
 import asyncio
 import builtins
+import math
 import signal
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import paho.mqtt.client as mqtt
 import structlog
 from opentelemetry import metrics
-from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.prometheus import PrometheusMetricReader
+from opentelemetry.metrics import CallbackOptions, Observation
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
-from prometheus_client import start_http_server
 
 from mosquitto_exporter._version import __version__
 from mosquitto_exporter.config import Config, load_config
+from mosquitto_exporter.mqtt_tls import broker_tls_context
+from mosquitto_exporter.otlp import create_exporter
+from mosquitto_exporter.readiness import BrokerReadiness, start_metrics_server
 
 logger = structlog.get_logger()
 
@@ -32,6 +36,7 @@ class SYSMetric:
     type: str
     description: str
     value_type: builtins.type
+    attributes: dict[str, str] = field(default_factory=dict)
 
 
 SYS_METRICS = [
@@ -134,7 +139,7 @@ SYS_METRICS = [
     SYSMetric(
         "$SYS/broker/clients/disconnected",
         "mosquitto_clients_disconnected",
-        "counter",
+        "gauge",
         "Disconnected clients",
         int,
     ),
@@ -238,15 +243,106 @@ SYS_METRICS = [
 ]
 
 
+def flashmq_metrics(thread_count: int) -> list[SYSMetric]:
+    """Select FlashMQ's exact statistics topics, with bounded worker series."""
+    metrics_list = [
+        SYSMetric(
+            "$SYS/broker/clients/total",
+            "flashmq_clients_connected",
+            "gauge",
+            "Connected FlashMQ clients",
+            int,
+        ),
+        SYSMetric(
+            "$SYS/broker/load/messages/received/total",
+            "flashmq_messages_received_total",
+            "counter",
+            "Total messages received",
+            int,
+        ),
+        SYSMetric(
+            "$SYS/broker/load/messages/sent/total",
+            "flashmq_messages_sent_total",
+            "counter",
+            "Total messages sent",
+            int,
+        ),
+        SYSMetric(
+            "$SYS/broker/load/messages/received/persecond",
+            "flashmq_messages_received_per_second",
+            "gauge",
+            "Broker-reported received messages per second",
+            float,
+        ),
+        SYSMetric(
+            "$SYS/broker/load/messages/sent/persecond",
+            "flashmq_messages_sent_per_second",
+            "gauge",
+            "Broker-reported sent messages per second",
+            float,
+        ),
+        SYSMetric(
+            "$SYS/broker/subscriptions/count",
+            "flashmq_subscriptions_count",
+            "gauge",
+            "Current subscriptions",
+            int,
+        ),
+        SYSMetric(
+            "$SYS/broker/retained messages/count",
+            "flashmq_retained_messages_count",
+            "gauge",
+            "Current retained messages",
+            int,
+        ),
+        SYSMetric(
+            "$SYS/broker/sessions/total", "flashmq_sessions_count", "gauge", "Current sessions", int
+        ),
+    ]
+    for thread in range(thread_count):
+        for suffix, name, description in (
+            ("latest__ms", "flashmq_thread_drift_milliseconds", "Latest worker event-loop drift"),
+            (
+                "moving_avg__ms",
+                "flashmq_thread_drift_moving_average_milliseconds",
+                "Moving average of worker event-loop drift",
+            ),
+        ):
+            metrics_list.append(
+                SYSMetric(
+                    f"$SYS/broker/threads/{thread}/drift/{suffix}",
+                    name,
+                    "gauge",
+                    description,
+                    int,
+                    {"thread": str(thread)},
+                )
+            )
+    return metrics_list
+
+
 class SYSMetricsCollector:
     """Receive broker statistics and expose them through configured metric readers."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
+        self.sys_metrics = (
+            flashmq_metrics(config.metrics.flashmq_threads)
+            if config.metrics.broker_type == "flashmq"
+            else SYS_METRICS
+        )
+        self.readiness = BrokerReadiness(min(config.metrics.stale_threshold, 45))
+        self._metrics_server: Any = None
+        self._metrics_thread: Any = None
         self.client: mqtt.Client | None = None
         self.metrics_data: dict[str, Any] = {}
         self.last_update: float = 0
         self.otel_metrics: dict[str, Any] = {}
+        self._values: dict[str, int | float] = {}
+        self._counter_epochs: dict[str, int] = {}
+        self._value_updates: dict[str, float] = {}
+        self._values_lock = threading.Lock()
+        self._stop_event = asyncio.Event()
         self._setup_otel()
 
     def _setup_otel(self) -> None:
@@ -265,7 +361,7 @@ class SYSMetricsCollector:
             readers.append(prometheus_reader)
 
         if self.config.otel.endpoint:
-            otlp_exporter = OTLPMetricExporter(
+            otlp_exporter = create_exporter(
                 endpoint=self.config.otel.endpoint,
                 insecure=self.config.otel.insecure,
                 timeout=self.config.otel.timeout,
@@ -284,19 +380,48 @@ class SYSMetricsCollector:
 
     def _create_otel_metrics(self) -> None:
         self.otel_metrics = {}
-        for sys_metric in SYS_METRICS:
-            if sys_metric.type == "counter":
-                self.otel_metrics[sys_metric.name] = self.meter.create_counter(
-                    sys_metric.name,
-                    description=sys_metric.description,
-                    unit=sys_metric.name.split("_")[-1] if "_" in sys_metric.name else "1",
-                )
-            else:
-                self.otel_metrics[sys_metric.name] = self.meter.create_gauge(
-                    sys_metric.name,
-                    description=sys_metric.description,
-                    unit=sys_metric.name.split("_")[-1] if "_" in sys_metric.name else "1",
-                )
+        groups: dict[str, list[SYSMetric]] = {}
+        for sys_metric in self.sys_metrics:
+            if sys_metric.value_type is not str:
+                groups.setdefault(sys_metric.name, []).append(sys_metric)
+        for name, definitions in groups.items():
+
+            def observe(
+                _options: CallbackOptions, series: list[SYSMetric] = definitions
+            ) -> list[Observation]:
+                with self._values_lock:
+                    now = time.monotonic()
+                    observations = []
+                    for definition in series:
+                        updated = (
+                            self._value_updates.get(definition.topic, 0)
+                            if self.config.metrics.broker_type == "flashmq"
+                            else self.last_update
+                        )
+                        value = self._values.get(definition.topic)
+                        if (
+                            value is not None
+                            and now - updated <= self.config.metrics.stale_threshold
+                        ):
+                            attributes: dict[str, str | int] = dict(definition.attributes)
+                            if definition.type == "counter":
+                                attributes["counter_epoch"] = self._counter_epochs.get(
+                                    definition.topic, 0
+                                )
+                            observations.append(Observation(value, attributes=attributes))
+                    return observations
+
+            # $SYS publishes absolute broker totals. Observable instruments report
+            # the current snapshot without adding it twice. A broker reset gets
+            # a new stream identity so delta readers never compute a negative sum.
+            create = (
+                self.meter.create_observable_counter
+                if definitions[0].type == "counter"
+                else self.meter.create_observable_gauge
+            )
+            self.otel_metrics[name] = create(
+                name, callbacks=[observe], description=definitions[0].description
+            )
 
     def _on_connect(
         self,
@@ -306,10 +431,27 @@ class SYSMetricsCollector:
         reason_code: mqtt.ReasonCode,
         _properties: mqtt.Properties | None,
     ) -> None:
-        logger.info("Connected to Mosquitto", reason_code=reason_code)
-        topics = [m.topic for m in SYS_METRICS]
+        logger.info(
+            "Connected to MQTT broker",
+            broker_type=self.config.metrics.broker_type,
+            reason_code=reason_code,
+        )
+        self.readiness.connected(reason_code == 0)
+        if reason_code != 0:
+            return
+        topics = [m.topic for m in self.sys_metrics]
         for topic in topics:
             client.subscribe(topic, qos=0)
+
+    def _on_disconnect(
+        self,
+        _client: mqtt.Client,
+        _userdata: Any,
+        _flags: mqtt.DisconnectFlags,
+        _reason_code: mqtt.ReasonCode,
+        _properties: mqtt.Properties | None,
+    ) -> None:
+        self.readiness.connected(False)
 
     def _on_message(self, _client: mqtt.Client, _userdata: Any, msg: mqtt.MQTTMessage) -> None:
         try:
@@ -320,14 +462,37 @@ class SYSMetricsCollector:
             logger.warning("Failed to parse message", topic=msg.topic, error=str(e), exc_info=True)
 
     def _parse_and_store(self, topic: str, value: str) -> None:
-        for sys_metric in SYS_METRICS:
+        for sys_metric in self.sys_metrics:
             if topic == sys_metric.topic:
                 try:
+                    if sys_metric.topic == "$SYS/broker/uptime":
+                        value = value.removesuffix(" seconds")
                     parsed = sys_metric.value_type(value)
-                    self.metrics_data[sys_metric.name] = parsed
-                    self._record_metric(sys_metric.name, parsed, sys_metric.type)
-                    self.last_update = time.time()
+                    if sys_metric.name in (
+                        "flashmq_clients_connected",
+                        "mosquitto_clients_connected",
+                    ):
+                        self.readiness.observe(parsed)
+                    if isinstance(parsed, (int, float)) and (
+                        not math.isfinite(parsed) or parsed < 0
+                    ):
+                        raise ValueError("Expected a finite nonnegative broker statistic")
+                    if sys_metric.attributes:
+                        self.metrics_data.setdefault(sys_metric.name, {})[
+                            sys_metric.attributes["thread"]
+                        ] = parsed
+                    else:
+                        self.metrics_data[sys_metric.name] = parsed
+                    self._record_metric(sys_metric.topic, parsed, sys_metric.type)
+                    self.last_update = time.monotonic()
+                    if self.config.metrics.broker_type == "mosquitto":
+                        self.readiness.refresh()
                 except ValueError:
+                    if sys_metric.name in (
+                        "flashmq_clients_connected",
+                        "mosquitto_clients_connected",
+                    ):
+                        self.readiness.observe(math.nan)
                     logger.warning(
                         "Failed to parse value",
                         topic=topic,
@@ -336,31 +501,43 @@ class SYSMetricsCollector:
                     )
                 break
 
-    def _record_metric(self, name: str, value: int | float, metric_type: str) -> None:
+    def _record_metric(self, topic: str, value: int | float, metric_type: str) -> None:
         # Broker version is text metadata, not a numeric gauge sample.
         if not isinstance(value, (int, float)):
             return
-        metric = self.otel_metrics.get(name)
-        if metric and metric_type == "counter":
-            metric.add(value)
-        elif metric and metric_type == "gauge":
-            metric.set(value)
+        with self._values_lock:
+            previous = self._values.get(topic)
+            if metric_type == "counter" and previous is not None and value < previous:
+                self._counter_epochs[topic] = self._counter_epochs.get(topic, 0) + 1
+            self._values[topic] = value
+            self._value_updates[topic] = time.monotonic()
 
     async def start(self) -> None:
         """Connect to the broker and run periodic metric exports until cancelled."""
         self.client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
             client_id=self.config.mqtt.client_id,
-            protocol=mqtt.MQTTv5,
+            protocol=mqtt.MQTTv5 if self.config.mqtt.version == 5 else mqtt.MQTTv311,
         )
         self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
 
         if self.config.mqtt.username:
             self.client.username_pw_set(self.config.mqtt.username, self.config.mqtt.password)
 
+        if self.config.mqtt.tls_enabled:
+            self.client.tls_set_context(
+                broker_tls_context(
+                    self.config.mqtt.tls_ca_cert,
+                    self.config.mqtt.tls_certfile,
+                    self.config.mqtt.tls_keyfile,
+                )
+            )
+
         logger.info(
-            "Connecting to Mosquitto",
+            "Connecting to MQTT broker",
+            broker_type=self.config.metrics.broker_type,
             host=self.config.mqtt.upstream_host,
             port=self.config.mqtt.upstream_port,
         )
@@ -372,13 +549,20 @@ class SYSMetricsCollector:
         self.client.loop_start()
 
         if self.config.prometheus.enabled:
-            start_http_server(self.config.prometheus.port, addr="0.0.0.0")
+            self._metrics_server, self._metrics_thread = start_metrics_server(
+                self.config.prometheus.port, self.readiness.is_ready, addr="0.0.0.0"
+            )
             logger.info("Prometheus metrics server started", port=self.config.prometheus.port)
 
         try:
-            while True:
-                await asyncio.sleep(self.config.metrics.scrape_interval)
-                if time.time() - self.last_update > self.config.metrics.stale_threshold:
+            while not self._stop_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=self.config.metrics.scrape_interval
+                    )
+                except TimeoutError:
+                    pass
+                if time.monotonic() - self.last_update > self.config.metrics.stale_threshold:
                     logger.warning("No metrics received recently", last_update=self.last_update)
         except asyncio.CancelledError:
             logger.info("Collector stopped")
@@ -387,9 +571,18 @@ class SYSMetricsCollector:
 
     def stop(self) -> None:
         """Stop the MQTT network loop and disconnect the collector."""
+        self._stop_event.set()
+        self.readiness.connected(False)
+        if self._metrics_server:
+            self._metrics_server.shutdown()
+            self._metrics_thread.join(timeout=5)
+            self._metrics_server.server_close()
+            self._metrics_server = None
+            self._metrics_thread = None
         if self.client:
-            self.client.loop_stop()
             self.client.disconnect()
+            self.client.loop_stop()
+            self.client = None
 
 
 async def main() -> None:

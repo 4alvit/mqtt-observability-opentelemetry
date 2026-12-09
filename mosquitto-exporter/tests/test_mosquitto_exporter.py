@@ -166,32 +166,6 @@ class TestSYSMetricsCollector:
         collector._parse_and_store("$SYS/unknown/topic", "123")  # pylint: disable=protected-access
         # Should not crash, just ignore
 
-    def test_record_metric_counter(self):
-        """Test recording counter metric."""
-        config = Config()
-        collector = create_mock_collector(config)
-
-        # Create a mock counter
-        mock_counter = MagicMock()
-        collector.otel_metrics["test_counter"] = mock_counter
-
-        # Verify the collector implementation directly in this focused unit test.
-        collector._record_metric("test_counter", 5, "counter")  # pylint: disable=protected-access
-        mock_counter.add.assert_called_once_with(5)
-
-    def test_record_metric_gauge(self):
-        """Record the latest numeric value on the named gauge."""
-        config = Config()
-        collector = create_mock_collector(config)
-
-        # Create a mock gauge
-        mock_gauge = MagicMock()
-        collector.otel_metrics["test_gauge"] = mock_gauge
-
-        # Verify the collector implementation directly in this focused unit test.
-        collector._record_metric("test_gauge", 42, "gauge")  # pylint: disable=protected-access
-        mock_gauge.set.assert_called_once_with(42)
-
 
 @pytest.mark.asyncio
 class TestSYSMetricsCollectorAsync:
@@ -206,14 +180,15 @@ class TestSYSMetricsCollectorAsync:
             mock_client = MagicMock()
             mock_client_class.return_value = mock_client
 
-            with patch("mosquitto_exporter.app.start_http_server") as start_http_server:
+            with patch("mosquitto_exporter.app.start_metrics_server") as start_http_server:
+                start_http_server.return_value = (MagicMock(), MagicMock())
                 # Start collector (will run briefly)
                 task = asyncio.create_task(collector.start())
                 await asyncio.sleep(0.1)
                 task.cancel()
                 await task
 
-            start_http_server.assert_called_once_with(config.prometheus.port, addr="0.0.0.0")
+            start_http_server.assert_called_once_with(config.prometheus.port, collector.readiness.is_ready, addr="0.0.0.0")
             mock_client_class.assert_called_once()
             mock_client.connect_async.assert_called_once()
             mock_client.loop_start.assert_called_once()
@@ -226,7 +201,7 @@ class TestSYSMetricsCollectorAsync:
         collector = create_mock_collector(config)
 
         mock_client = MagicMock()
-        mock_reason_code = MagicMock()
+        mock_reason_code = 0
         mock_properties = MagicMock()
 
         # Verify the collector implementation directly in this focused unit test.
@@ -241,9 +216,9 @@ async def test_malformed_payload_logs_traceback_and_keeps_callback_usable():
     """A corrupt broker payload must not prevent processing the next valid message."""
     config = Config(prometheus=PrometheusConfig(enabled=False))
     collector = create_mock_collector(config)
+    collector._stop_event.set()
     with (
         patch("paho.mqtt.client.Client") as client_class,
-        patch("mosquitto_exporter.app.asyncio.sleep", side_effect=asyncio.CancelledError),
         patch("mosquitto_exporter.app.logger") as log,
     ):
         await collector.start()
@@ -271,3 +246,80 @@ def test_protocol_version_from_environment(monkeypatch, version, expected):
             MQTTConfig()
     else:
         assert MQTTConfig().version == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version,protocol", [(3, 4), (5, 5)])
+async def test_configured_protocol_and_signal_shutdown(version, protocol):
+    """The configured wire protocol reaches Paho and shutdown ends the main loop."""
+    collector = create_mock_collector(
+        Config(mqtt=MQTTConfig(version=version), prometheus=PrometheusConfig(enabled=False))
+    )
+    with patch("mosquitto_exporter.app.mqtt.Client") as client_class:
+        task = asyncio.create_task(collector.start())
+        await asyncio.sleep(0)
+        assert client_class.call_args.kwargs["protocol"] == protocol
+        collector.stop()
+        await asyncio.wait_for(task, timeout=1)
+        client_class.return_value.disconnect.assert_called_once()
+        client_class.return_value.loop_stop.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "value,expected", [("mosquitto", "mosquitto"), ("flashmq", "flashmq"), ("auto", None)]
+)
+def test_broker_profile_from_environment(monkeypatch, value, expected):
+    monkeypatch.setenv("METRICS_BROKER_TYPE", value)
+    if expected is None:
+        with pytest.raises(ValidationError):
+            MetricsConfig()
+    else:
+        assert MetricsConfig().broker_type == expected
+
+
+@pytest.mark.parametrize("value", ["0", "33", "invalid"])
+def test_flashmq_threads_are_bounded(monkeypatch, value):
+    monkeypatch.setenv("METRICS_FLASHMQ_THREADS", value)
+    with pytest.raises(ValidationError):
+        MetricsConfig()
+
+
+@pytest.mark.parametrize("thread_count", [1, 2, 32])
+def test_flashmq_exact_subscriptions_and_no_mosquitto_fallback(thread_count):
+    collector = create_mock_collector(
+        Config(
+            metrics=MetricsConfig(
+                broker_type="flashmq",
+                flashmq_threads=thread_count,
+            )
+        )
+    )
+    client = MagicMock()
+    collector._on_connect(client, None, None, 0, None)
+    actual = {call.args[0] for call in client.subscribe.call_args_list}
+    expected = {
+        "$SYS/broker/clients/total",
+        "$SYS/broker/load/messages/received/total",
+        "$SYS/broker/load/messages/sent/total",
+        "$SYS/broker/load/messages/received/persecond",
+        "$SYS/broker/load/messages/sent/persecond",
+        "$SYS/broker/subscriptions/count",
+        "$SYS/broker/retained messages/count",
+        "$SYS/broker/sessions/total",
+    } | {
+        f"$SYS/broker/threads/{thread}/drift/{suffix}"
+        for thread in range(thread_count)
+        for suffix in ("latest__ms", "moving_avg__ms")
+    }
+    assert actual == expected
+    assert client.subscribe.call_count == 8 + 2 * thread_count
+    assert all("#" not in topic and "+" not in topic for topic in actual)
+    for topic in (
+        "$SYS/broker/uptime",
+        "$SYS/broker/version",
+        "$SYS/broker/bytes/received",
+        f"$SYS/broker/threads/{thread_count}/drift/latest__ms",
+    ):
+        collector._parse_and_store(topic, "999")
+    assert collector.metrics_data == {}
+    assert collector.last_update == 0
