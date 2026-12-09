@@ -1,23 +1,29 @@
 import asyncio
 import logging
 import signal
+import time
 from typing import Any
 
 import paho.mqtt.client as mqtt
 import structlog
 from opentelemetry import trace
-from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter, SpanExporter
 from opentelemetry.trace import SpanKind, TraceFlags, TraceState
-from prometheus_client import Counter, Histogram, start_http_server
+from prometheus_client import Counter, Gauge, Histogram
 
 from mqtt_interceptor.config import Config, load_config
+from mqtt_interceptor.otlp import create_exporter
+from mqtt_interceptor.readiness import BrokerReadiness, start_metrics_server
 
 logger = structlog.get_logger()
 
 # Metrics
+last_message_timestamp = Gauge(
+    "mqtt_interceptor_last_message_timestamp_seconds",
+    "Unix timestamp of the latest message received on the configured topics",
+)
 messages_intercepted = Counter(
     "mqtt_interceptor_messages_intercepted_total",
     "Total messages intercepted",
@@ -50,6 +56,7 @@ class TraceContextPropagator:
 
     TRACEPARENT_KEY = "traceparent"
     TRACESTATE_KEY = "tracestate"
+    MAX_TRACESTATE_LENGTH = 8192
 
     def __init__(self, propagator_type: str = "w3c"):
         self.propagator_type = propagator_type
@@ -90,7 +97,11 @@ class TraceContextPropagator:
 
             version, trace_id, parent_id, flags = parts
             trace_flags = TraceFlags(int(flags, 16))
-            trace_state = TraceState.from_header(tracestate) if tracestate else TraceState()
+            trace_state = (
+                TraceState.from_header([tracestate])
+                if tracestate and len(tracestate) <= self.MAX_TRACESTATE_LENGTH
+                else TraceState()
+            )
 
             span_context = trace.SpanContext(
                 trace_id=int(trace_id, 16),
@@ -132,20 +143,11 @@ class TopicSpanProcessor:
         self.tracer = tracer
         self.topic_patterns = topic_patterns
         self.sample_rate = sample_rate
-        self._compile_patterns()
-
-    def _compile_patterns(self) -> None:
-        import re
-
-        self.compiled_patterns = []
-        for pattern in self.topic_patterns:
-            regex = pattern.replace("+", "[^/]+").replace("#", ".*")
-            self.compiled_patterns.append(re.compile(f"^{regex}$"))
 
     def matches(self, topic: str) -> tuple[bool, str | None]:
-        for i, pattern in enumerate(self.compiled_patterns):
-            if pattern.match(topic):
-                return True, self.topic_patterns[i]
+        for pattern in self.topic_patterns:
+            if mqtt.topic_matches_sub(pattern, topic):
+                return True, pattern
         return False, None
 
     def extract_attributes(self, topic: str, pattern: str) -> dict[str, str]:
@@ -166,7 +168,11 @@ class TopicSpanProcessor:
         return random.random() < self.sample_rate
 
     def create_span(
-        self, topic: str, direction: str, attributes: dict[str, str] | None = None
+        self,
+        topic: str,
+        direction: str,
+        attributes: dict[str, str] | None = None,
+        parent: trace.SpanContext | None = None,
     ) -> trace.Span | None:
         matched, pattern = self.matches(topic)
         if not matched or pattern is None or not self.should_sample():
@@ -182,7 +188,8 @@ class TopicSpanProcessor:
         else:
             kind = SpanKind.CONSUMER
 
-        span = self.tracer.start_span(span_name, kind=kind, attributes=attrs)
+        context = trace.set_span_in_context(trace.NonRecordingSpan(parent)) if parent else None
+        span = self.tracer.start_span(span_name, kind=kind, attributes=attrs, context=context)
         span_created.labels(topic_pattern=pattern, span_kind=direction).inc()
         return span
 
@@ -193,6 +200,9 @@ class MQTTInterceptor:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.running = False
+        self.readiness = BrokerReadiness()
+        self._metrics_server: Any = None
+        self._metrics_thread: Any = None
         self.client: mqtt.Client | None = None
         self.propagator = TraceContextPropagator(config.trace.propagator)
         self.tracer: trace.Tracer | None = None
@@ -209,9 +219,9 @@ class MQTTInterceptor:
         )
         provider = TracerProvider(resource=resource)
 
-        exporter: OTLPSpanExporter | ConsoleSpanExporter
+        exporter: SpanExporter
         if self.config.otel.endpoint:
-            exporter = OTLPSpanExporter(
+            exporter = create_exporter(
                 endpoint=self.config.otel.endpoint,
                 insecure=self.config.otel.insecure,
                 timeout=self.config.otel.timeout,
@@ -237,14 +247,34 @@ class MQTTInterceptor:
         properties: mqtt.Properties | None,
     ) -> None:
         logger.info("Interceptor connected", reason_code=reason_code)
+        self.readiness.connected(reason_code == 0)
+        if reason_code != 0:
+            return
         for pattern in self.config.trace.topic_patterns:
             client.subscribe(pattern, qos=2)
+
+    def _on_disconnect(
+        self,
+        _client: mqtt.Client,
+        _userdata: Any,
+        _flags: mqtt.DisconnectFlags,
+        _reason_code: mqtt.ReasonCode,
+        _properties: mqtt.Properties | None,
+    ) -> None:
+        self.readiness.connected(False)
 
     def _on_message(self, client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
         with intercept_latency.labels(direction="subscribe").time():
             self._handle_publish(msg)
 
     def _handle_publish(self, msg: mqtt.MQTTMessage) -> None:
+        received_at = time.time()
+        last_message_timestamp.set(received_at)
+        if any(
+            mqtt.topic_matches_sub(pattern, msg.topic)
+            for pattern in self.config.trace.topic_patterns
+        ):
+            self.readiness.observe(received_at)
         messages_intercepted.labels(direction="subscribe", topic_pattern="all").inc()
 
         span_context = self.propagator.extract(
@@ -257,7 +287,9 @@ class MQTTInterceptor:
 
         if self.span_processor:
             attrs = {"mqtt.qos": str(msg.qos), "mqtt.retain": str(msg.retain)}
-            span = self.span_processor.create_span(msg.topic, "subscribe", attrs)
+            span = self.span_processor.create_span(
+                msg.topic, "subscribe", attrs, parent=span_context
+            )
             if span:
                 with trace.use_span(span, end_on_exit=True):
                     pass
@@ -271,6 +303,7 @@ class MQTTInterceptor:
             protocol=mqtt.MQTTv5 if self.config.mqtt.version == 5 else mqtt.MQTTv311,
         )
         self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
 
         if self.config.mqtt.username:
@@ -286,7 +319,9 @@ class MQTTInterceptor:
         self.client.loop_start()
 
         if self.config.metrics.enabled:
-            start_http_server(self.config.metrics.port)
+            self._metrics_server, self._metrics_thread = start_metrics_server(
+                self.config.metrics.port, self.readiness.is_ready
+            )
             logger.info("Metrics server started", port=self.config.metrics.port)
 
         logger.info(
@@ -296,6 +331,13 @@ class MQTTInterceptor:
 
     async def stop(self) -> None:
         self.running = False
+        self.readiness.connected(False)
+        if self._metrics_server:
+            self._metrics_server.shutdown()
+            self._metrics_thread.join(timeout=5)
+            self._metrics_server.server_close()
+            self._metrics_server = None
+            self._metrics_thread = None
         if self.client:
             self.client.loop_stop()
             self.client.disconnect()
