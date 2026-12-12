@@ -414,14 +414,15 @@ class SYSMetricsCollector:
             # $SYS publishes absolute broker totals. Observable instruments report
             # the current snapshot without adding it twice. A broker reset gets
             # a new stream identity so delta readers never compute a negative sum.
-            create = (
-                self.meter.create_observable_counter
-                if definitions[0].type == "counter"
-                else self.meter.create_observable_gauge
-            )
-            self.otel_metrics[name] = create(
-                name, callbacks=[observe], description=definitions[0].description
-            )
+            description = definitions[0].description
+            if definitions[0].type == "counter":
+                self.otel_metrics[name] = self.meter.create_observable_counter(
+                    name, callbacks=[observe], description=description
+                )
+            else:
+                self.otel_metrics[name] = self.meter.create_observable_gauge(
+                    name, callbacks=[observe], description=description
+                )
 
     def _on_connect(
         self,
