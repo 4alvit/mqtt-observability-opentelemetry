@@ -8,7 +8,7 @@ jobs:
     uses: ./.github/workflows/quality-gate.yml
     permissions:
       contents: read
-      actions: read
+      actions: write
       security-events: write
   deploy:
     name: Apply observability to k3s
