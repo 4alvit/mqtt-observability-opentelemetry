@@ -59,7 +59,7 @@ weak, mismatched or encrypted client keys fail without an interactive prompt.
 The implementation is local to these exporter sessions and does not modify
 Requests, urllib3, SSL, or unrelated clients globally. The supported dependency
 contract is pinned in each component lock: OpenTelemetry 1.44.0, Requests 2.34.2,
-urllib3 2.8.0 and cryptography 50.0.2. CI exercises CPython 3.11 and 3.14 on Linux;
+urllib3 2.8.0 and cryptography 51.0.1. CI exercises CPython 3.11 and 3.14 on Linux;
 other platform builds require compatible cryptography support and are not
 claimed verified by these tests.
 

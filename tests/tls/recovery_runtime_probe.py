@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 def main() -> None:
     assert os.getuid() == os.getgid() == 65532
     assert sys.version_info[:2] == (3, 14)
-    assert cryptography.__version__ == "50.0.2"
+    assert cryptography.__version__ == "51.0.1"
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
     assert hasattr(ssl.SSLSocket, "get_verified_chain")
