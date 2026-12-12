@@ -20,7 +20,7 @@ dependencies = [
     "opentelemetry-exporter-otlp==1.45.3",
     "requests==2.34.2",
     "urllib3==2.8.0",
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
     "opentelemetry-exporter-prometheus>=0.42b0",
     "pyyaml>=6.0",
     "pydantic>=2.5.0",
