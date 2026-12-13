@@ -8,7 +8,8 @@
     "codeql.yml",
     "release-security.yml",
     "dependency-review.yml",
-    "toolkit-drift.yml"
+    "toolkit-drift.yml",
+    "workflow-syntax.yml"
   ],
   "artifact_pattern": "release-assets*",
   "version_file": "mqtt-interceptor/pyproject.toml",
