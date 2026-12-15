@@ -642,7 +642,7 @@ wheels = [
 
 [[package]]
 name = "mosquitto-exporter"
-version = "0.2.12"
+version = "0.0.0+state"
 source = { virtual = "." }
 dependencies = [
     { name = "cryptography" },
