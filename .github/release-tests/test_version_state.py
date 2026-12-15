@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tarfile
 import tempfile
@@ -72,7 +72,7 @@ class VersionStateTests(unittest.TestCase):
         return self.root
 
     def git(self, *args):
-        return subprocess.run(
+        return subprocess.run(  # nosec B603, B607 - fixed local Git argv in a throwaway repository
             ["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True
         ).stdout.strip()
 
@@ -118,7 +118,7 @@ class VersionStateTests(unittest.TestCase):
         self.assertEqual(version_state.base_version(tree, legacy), "2.5.42")
 
     def test_importing_without_scripts_on_the_path_works(self):
-        completed = subprocess.run(
+        completed = subprocess.run(  # nosec B603 - fixed local interpreter probe
             [sys.executable, "-c",
              "import importlib.util, sys; "
              "spec = importlib.util.spec_from_file_location('probe', sys.argv[1]); "
@@ -129,6 +129,13 @@ class VersionStateTests(unittest.TestCase):
             env={"PATH": "/usr/bin:/bin", "PYTHONPATH": ""},
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_a_declared_input_that_is_also_the_authored_file_is_not_a_placeholder(self):
+        config = policy(files=[{"path": "VERSION", "format": "text", "value": "package"}])
+        tree = self.tree()
+        evidence = version_state.check(tree, config)
+        self.assertEqual(evidence[0]["base_version"], "1.2.3")
+        self.assertEqual(evidence[0]["placeholders"], [{"path": "VERSION", "authored": True}])
 
     def test_check_proves_placeholders(self):
         evidence = version_state.check(self.tree(), policy())
