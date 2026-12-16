@@ -19,7 +19,7 @@ dependencies = [
     "opentelemetry-sdk>=1.21.0",
     "opentelemetry-exporter-otlp==1.46.1",
     "requests==2.34.2",
-    "urllib3==2.8.0",
+    "urllib3==2.8.1",
     "cryptography==51.0.1",
     "pyyaml>=6.0",
     "pydantic>=2.5.0",
