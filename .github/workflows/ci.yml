@@ -13,7 +13,7 @@ env:
 jobs:
   lint:
     name: Lint and type checks
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ac435cf0038e3f886abe660ec34c8d769ce0d505
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@943d034ed9ec5ec92490f22e5cc7e6f9d244e1fd
     strategy:
       matrix:
         component:
@@ -33,7 +33,7 @@ jobs:
       suite-timeout-minutes: 30
   test:
     name: Unit tests
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ac435cf0038e3f886abe660ec34c8d769ce0d505
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@943d034ed9ec5ec92490f22e5cc7e6f9d244e1fd
     strategy:
       matrix:
         component:
@@ -53,7 +53,7 @@ jobs:
       suite-timeout-minutes: 30
   docker-compose-test:
     name: Docker Compose Integration Test
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ac435cf0038e3f886abe660ec34c8d769ce0d505
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@943d034ed9ec5ec92490f22e5cc7e6f9d244e1fd
     needs: [lint, test]
     permissions:
       contents: read
@@ -88,7 +88,7 @@ jobs:
         run: uv run --project mqtt-interceptor --locked python scripts/kubernetes_smoke.py
   otlp-tls:
     name: otlp-tls
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ac435cf0038e3f886abe660ec34c8d769ce0d505
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@943d034ed9ec5ec92490f22e5cc7e6f9d244e1fd
     strategy:
       fail-fast: false
       matrix:
