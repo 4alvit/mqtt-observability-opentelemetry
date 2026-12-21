@@ -227,7 +227,7 @@ class MissingResourceStatusTests(unittest.TestCase):
                 self.assertTrue((fixture / "output").read_text())
                 self.assertEqual((root / "VERSION").read_text(), "1.2.3\n")
 
-    def assert_lookup_failure(self, versioned, path, failure):
+    def assert_lookup_failure(self, versioned, path, failure, *, staged=False):
         fixture, root, config, env, command = self.checkout(versioned)
         config["failure"] = {"request": ["GET", path], **failure}
         before = (fixture / "remote.json").read_bytes()
@@ -242,24 +242,34 @@ class MissingResourceStatusTests(unittest.TestCase):
         self.assertTrue(all(method == "GET" for method, _ in calls), calls)
         self.assertEqual((fixture / "remote.json").read_bytes(), before)
         self.assertEqual((root / "VERSION").read_text(), "1.2.3\n")
-        for name in (".release-plan.json", ".release-inputs.json", ".release-evidence"):
+        for name in (".release-plan.json", ".release-inputs.json"):
             self.assertFalse((root / name).exists(), name)
+        # The candidate's own absence probes run after the verified manifest is
+        # staged, so that staging directory is the one local artefact a refused
+        # lookup may leave behind. Nothing is published, tagged or reported.
+        self.assertEqual((root / ".release-evidence").exists(), staged, ".release-evidence")
         self.assertFalse((fixture / "output").exists())
 
     def test_status_shaped_error_strings_cannot_authorize_absence(self):
         # gh emits JSON `errors` strings verbatim, without the HTTP response code.
+        # These are the reads whose "missing" answer lets a publication proceed:
+        # the published release of the base and of the candidate, plus the
+        # candidate tag the non-versioned path adopts.
         for diagnostic in ("gh: HTTP 404", "gh: HTTP 404: upstream missing",
                            "gh: Not Found (HTTP 404)"):
             for versioned in (False, True):
-                paths = ["git/ref/tags/v1.2.3", "releases/tags/v1.2.3"]
+                paths = ["releases/tags/v1.2.3", "releases/tags/v1.2.3-beta.1"]
                 if versioned:
                     paths += [LEDGER, STATE_REF]
+                else:
+                    paths += ["git/ref/tags/v1.2.3-beta.1"]
                 for path in paths:
                     with self.subTest(versioned=versioned, path=path, diagnostic=diagnostic):
                         self.assert_lookup_failure(versioned, path, {
                             "status": 403, "body": {"errors": diagnostic.removeprefix("gh: ")},
                             "stderr": diagnostic,
-                        })
+                        }, staged=not versioned and path.startswith(
+                            ("releases/tags/v1.2.3-beta.", "git/ref/tags/v1.2.3-beta.")))
 
     def test_unavailable_or_non_404_status_fails_closed(self):
         failures = [
@@ -271,9 +281,17 @@ class MissingResourceStatusTests(unittest.TestCase):
         for versioned in (False, True):
             for failure in failures:
                 with self.subTest(versioned=versioned, failure=failure):
-                    self.assert_lookup_failure(versioned, "git/ref/tags/v1.2.3", failure)
+                    self.assert_lookup_failure(versioned, "releases/tags/v1.2.3", failure)
 
     def test_failed_write_is_not_replayed(self):
+        # The tag is written last: a publication stages its draft and assets
+        # first and only then writes refs/tags/<tag>, so the failed write is the
+        # final one and nothing is retried behind it.
+        staged = [
+            ["POST", "releases"],
+            ["POST", "releases/10/assets?name=package.tar.gz"],
+            ["POST", "releases/10/assets?name=release-manifest.json"],
+        ]
         for versioned in (False, True):
             with self.subTest(versioned=versioned):
                 fixture, root, config, env, command = self.checkout(versioned)
@@ -282,13 +300,17 @@ class MissingResourceStatusTests(unittest.TestCase):
                     "body": {"errors": "HTTP 404: authorization failed"},
                     "stderr": "gh: HTTP 404: authorization failed",
                 }
-                before = (fixture / "remote.json").read_bytes()
                 result = self.run_release(fixture, root, config, env, command)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("POST repos/" + REPO + "/git/refs", result.stderr)
                 calls = [json.loads(line) for line in (fixture / "calls.jsonl").read_text().splitlines()]
-                self.assertEqual([call for call in calls if call[0] != "GET"], [["POST", "git/refs"]])
-                self.assertEqual((fixture / "remote.json").read_bytes(), before)
+                writes = [call for call in calls if call[0] != "GET"]
+                self.assertEqual(writes, ([] if versioned else staged) + [["POST", "git/refs"]])
+                self.assertEqual(writes.count(["POST", "git/refs"]), 1)
+                remote = json.loads((fixture / "remote.json").read_text())
+                self.assertEqual(remote["refs"], [], "a failed tag write left a tag behind")
+                self.assertFalse([release for release in remote["releases"] if not release["draft"]],
+                                 "a failed tag write published a release")
                 self.assertFalse((root / ".release-plan.json").exists())
                 self.assertFalse((fixture / "output").exists())
 
